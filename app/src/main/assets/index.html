@@ -168,10 +168,17 @@
 <script src="https://www.youtube.com/iframe_api"></script>
 <script>
   let playlist = [], currentIndex = -1, prebufferedIndex = -1, queuedNextIndex = -1;
-  let cfg = { autoplay: true, loop: true, shuffle: false, captions: false };
+  let cfg = { autoplay: true, loop: true, shuffle: true, captions: false, v: 2 };
   try {
     const saved = JSON.parse(localStorage.getItem('tv_cfg') || 'null');
-    if (saved && typeof saved === 'object') cfg = { ...cfg, ...saved };
+    if (saved && typeof saved === 'object') {
+      cfg = { ...cfg, ...saved };
+      if (saved.v !== 2) {
+        cfg.shuffle = true;
+        cfg.v = 2;
+        localStorage.setItem('tv_cfg', JSON.stringify(cfg));
+      }
+    }
     if (typeof cfg.captions !== 'boolean') cfg.captions = false;
   } catch (e) {}
 
@@ -770,7 +777,7 @@
     renderList();
     closeModal('folder-modal');
     if (playlist.length > 0) {
-      if (cfg.autoplay) playTrack(0);
+      if (cfg.autoplay) playTrack(cfg.shuffle ? Math.floor(Math.random() * playlist.length) : 0);
       else setStatus(`Đã quét ${playlist.length} video — chọn video để phát`, false);
     } else {
       setStatus('Không tìm thấy file video trong thư mục này', true);
@@ -856,7 +863,7 @@
     playlist = loaded;
     document.getElementById('txt-path').textContent = filePath;
     renderList();
-    if (cfg.autoplay) playTrack(0);
+    if (cfg.autoplay) playTrack(cfg.shuffle ? Math.floor(Math.random() * playlist.length) : 0);
     else setStatus(`Đã nạp ${playlist.length} bài từ playlist — chọn bài để phát`, false);
   }
 
@@ -876,7 +883,7 @@
       playlist = loaded;
       document.getElementById('txt-path').textContent = file.name;
       saveTxt();
-      if (cfg.autoplay) playTrack(0);
+      if (cfg.autoplay) playTrack(cfg.shuffle ? Math.floor(Math.random() * playlist.length) : 0);
       else setStatus(`Đã nạp ${playlist.length} bài từ ${file.name}`, false);
     };
     reader.readAsText(file);
