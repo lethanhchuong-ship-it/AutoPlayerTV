@@ -22,7 +22,8 @@
   video, #yt-wrap, #yt-player, #yt-wrap iframe { width: 100%; height: 100%; object-fit: contain; background: #000; border: 0; }
   #yt-wrap { display: none; position: relative; }
   #hud { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; justify-content: space-between; gap: 10px; pointer-events: none; z-index: 20; }
-  .badge { background: rgba(15, 23, 42, 0.88); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; font-size: 13px; max-width: 68%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { background: rgba(15, 23, 42, 0.88); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; font-size: 13px; max-width: 68%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: opacity 0.25s ease; }
+  .badge.hidden { opacity: 0; visibility: hidden; }
   .badge.error { border-color: var(--err); color: #fca5a5; }
   #buffer-badge { border-color: var(--ok); color: #34d399; display: none; }
   #native-hud-bar { position: absolute; bottom: 12px; left: 12px; right: 12px; display: none; align-items: center; gap: 10px; background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; z-index: 20; font-size: 12px; pointer-events: none; }
@@ -103,7 +104,10 @@
   <div class="row nowrap">
     <button id="btn-autoplay" class="sm grow" onclick="toggleFlag('autoplay')">▶ Tự phát</button>
     <button id="btn-loop" class="sm grow" onclick="toggleFlag('loop')">🔁 Loop</button>
+  </div>
+  <div class="row nowrap">
     <button id="btn-shuffle" class="sm grow" onclick="toggleFlag('shuffle')">🔀 Random</button>
+    <button id="btn-captions" class="sm grow" onclick="toggleFlag('captions')">💬 Phụ đề</button>
   </div>
 
   <div class="row nowrap" style="justify-content: space-between; font-size: 12px; color: var(--muted);">
@@ -164,10 +168,11 @@
 <script src="https://www.youtube.com/iframe_api"></script>
 <script>
   let playlist = [], currentIndex = -1, prebufferedIndex = -1, queuedNextIndex = -1;
-  let cfg = { autoplay: true, loop: true, shuffle: false };
+  let cfg = { autoplay: true, loop: true, shuffle: false, captions: false };
   try {
     const saved = JSON.parse(localStorage.getItem('tv_cfg') || 'null');
     if (saved && typeof saved === 'object') cfg = { ...cfg, ...saved };
+    if (typeof cfg.captions !== 'boolean') cfg.captions = false;
   } catch (e) {}
 
   let browsePath = "", plBrowsePath = "";
@@ -181,9 +186,12 @@
   // Playback engine state: 'none' | 'html5' | 'native' | 'youtube'
   let activeEngine = 'none';
   let isCurrentlyPlaying = false;
+  let userPaused = false;
   let nativePosMs = 0, nativeDurMs = 0;
   let autoFsDoneForTrack = false;
-  let osdTimer = null;
+  let osdTimer = null, bufBadgeTimer = null, offlineLossTimer = null;
+  let offlineCooldownUntil = 0, waitingForNetwork = false;
+  let lastObservedTime = -1, stallSeconds = 0;
 
   const playerZone = document.getElementById('player-zone');
   const videoEl = document.getElementById('local-video');
@@ -216,10 +224,13 @@
   function setFullscreen(enable) {
     const want = !!enable;
     document.body.classList.toggle('fs', want);
+    videoEl.controls = !want;
     if (window.AndroidBridge && typeof AndroidBridge.setFullscreenState === 'function') {
       AndroidBridge.setFullscreenState(want);
     }
     if (want) {
+      nowBadge.classList.add('hidden');
+      nativeHudBar.style.display = 'none';
       if (document.activeElement && typeof document.activeElement.blur === 'function') {
         document.activeElement.blur();
       }
@@ -243,6 +254,11 @@
   function setStatus(text, isError) {
     nowBadge.textContent = text;
     nowBadge.classList.toggle('error', !!isError);
+    if (!isError && isCurrentlyPlaying) {
+      nowBadge.classList.add('hidden');
+    } else {
+      nowBadge.classList.remove('hidden');
+    }
   }
 
   function updatePlayPauseUi(playing) {
@@ -250,7 +266,89 @@
     playPauseBtn.textContent = isCurrentlyPlaying ? '⏸ Tạm dừng' : '▶ Phát';
     playPauseBtn.classList.toggle('active', isCurrentlyPlaying);
     playPauseBtn.classList.toggle('primary', !isCurrentlyPlaying);
+    if (isCurrentlyPlaying) {
+      nowBadge.classList.add('hidden');
+      nativeHudBar.style.display = 'none';
+    }
   }
+
+  function isOnlineItem(item) {
+    return !!item && (item.type === 'youtube' || item.type === 'youtube_list' || item.type === 'online');
+  }
+
+  function hasLocalItems() {
+    return playlist.some(i => i.type === 'local');
+  }
+
+  function isInternetAvailable() {
+    if (Date.now() < offlineCooldownUntil) return false;
+    if (window.AndroidBridge && typeof AndroidBridge.isNetworkAvailable === 'function') {
+      try { return !!AndroidBridge.isNetworkAvailable(); } catch (e) {}
+    }
+    return navigator.onLine !== false;
+  }
+
+  function findNextLocalFrom(startIdx) {
+    if (!playlist.length) return -1;
+    const localIndices = [];
+    for (let i = 0; i < playlist.length; i++) {
+      if (playlist[i].type === 'local') localIndices.push(i);
+    }
+    if (!localIndices.length) return -1;
+    if (cfg.shuffle) {
+      const candidates = localIndices.filter(i => !playedHistory.has(i) && i !== currentIndex);
+      if (candidates.length > 0) return candidates[Math.floor(Math.random() * candidates.length)];
+      if (!cfg.loop && localIndices.length === 1 && currentIndex === localIndices[0]) return -1;
+      const fallback = localIndices.filter(i => i !== currentIndex);
+      return fallback.length ? fallback[Math.floor(Math.random() * fallback.length)] : localIndices[0];
+    }
+    for (let step = 0; step < playlist.length; step++) {
+      const idx = (Math.max(0, startIdx) + step) % playlist.length;
+      if (playlist[idx].type === 'local') return idx;
+    }
+    return localIndices[0];
+  }
+
+  function playNextLocal(toastMsg) {
+    const nextLocal = findNextLocalFrom(currentIndex + 1);
+    if (nextLocal !== -1) {
+      if (toastMsg) showOsd(toastMsg);
+      playTrack(nextLocal);
+      return true;
+    }
+    return false;
+  }
+
+  window.onNetworkStatusChanged = function(online) {
+    console.log('onNetworkStatusChanged:', online);
+    if (offlineLossTimer !== null) {
+      clearTimeout(offlineLossTimer);
+      offlineLossTimer = null;
+    }
+    if (online) {
+      offlineCooldownUntil = 0;
+      if (waitingForNetwork && playlist.length > 0) {
+        waitingForNetwork = false;
+        showOsd('🌐 Đã có Internet trở lại');
+        playTrack(currentIndex >= 0 ? currentIndex : 0);
+      }
+    } else {
+      if (currentIndex !== -1 && isOnlineItem(playlist[currentIndex])) {
+        offlineLossTimer = setTimeout(() => {
+          offlineLossTimer = null;
+          if (!isInternetAvailable() && currentIndex !== -1 && isOnlineItem(playlist[currentIndex])) {
+            if (!playNextLocal('📴 Mất Internet — phát file trong máy')) {
+              waitingForNetwork = true;
+              updatePlayPauseUi(false);
+              setStatus('📴 Mất kết nối Internet — đang chờ mạng...', true);
+            }
+          }
+        }, 3000);
+      }
+    }
+  };
+  window.addEventListener('online', () => window.onNetworkStatusChanged(true));
+  window.addEventListener('offline', () => window.onNetworkStatusChanged(false));
 
   function formatTime(sec) {
     if (!sec || !isFinite(sec) || sec < 0) return '00:00';
@@ -294,13 +392,14 @@
     iframe.setAttribute('allow', 'autoplay; encrypted-media; fullscreen; picture-in-picture');
     iframe.setAttribute('allowfullscreen', 'true');
     const origin = getValidOrigin();
+    const ccPol = cfg.captions ? 1 : 0;
     let src = '';
     if (item.type === 'youtube_list' && !item.ytId) {
-      src = `https://www.youtube.com/embed/videoseries?list=${encodeURIComponent(item.listId)}&autoplay=1&controls=1&rel=0&playsinline=1`;
+      src = `https://www.youtube.com/embed/videoseries?list=${encodeURIComponent(item.listId)}&autoplay=1&controls=1&rel=0&playsinline=1&iv_load_policy=3&cc_load_policy=${ccPol}`;
     } else if (item.type === 'youtube_list' && item.ytId) {
-      src = `https://www.youtube.com/embed/${encodeURIComponent(item.ytId)}?list=${encodeURIComponent(item.listId)}&autoplay=1&controls=1&rel=0&playsinline=1`;
+      src = `https://www.youtube.com/embed/${encodeURIComponent(item.ytId)}?list=${encodeURIComponent(item.listId)}&autoplay=1&controls=1&rel=0&playsinline=1&iv_load_policy=3&cc_load_policy=${ccPol}`;
     } else {
-      src = `https://www.youtube.com/embed/${encodeURIComponent(item.ytId)}?autoplay=1&controls=1&rel=0&playsinline=1`;
+      src = `https://www.youtube.com/embed/${encodeURIComponent(item.ytId)}?autoplay=1&controls=1&rel=0&playsinline=1&iv_load_policy=3&cc_load_policy=${ccPol}`;
     }
     if (origin) src += '&origin=' + encodeURIComponent(origin);
     iframe.src = src;
@@ -355,11 +454,8 @@
     if (activeEngine !== 'native') return;
     consecutiveErrors = 0;
     nativeDurMs = durMs || 0;
-    nativeHudBar.style.display = 'flex';
     document.getElementById('native-time-dur').textContent = formatTime(nativeDurMs / 1000);
     updatePlayPauseUi(true);
-    const cur = playlist[currentIndex];
-    if (cur) setStatus(`[${currentIndex + 1}/${playlist.length}] ${cur.title} (HW)`, false);
     enterAutoFullscreenIfReady();
   };
 
@@ -426,6 +522,51 @@
       playTrack(cfg.shuffle ? Math.floor(Math.random() * playlist.length) : 0);
     }
     setInterval(checkPrebuffer, 3000);
+    setInterval(checkNetworkAndStall, 3000);
+  }
+
+  function checkNetworkAndStall() {
+    if (waitingForNetwork) {
+      if (isInternetAvailable() && playlist.length > 0) {
+        waitingForNetwork = false;
+        playTrack(currentIndex >= 0 ? currentIndex : 0);
+      }
+      return;
+    }
+    if (currentIndex === -1 || !playlist.length || userPaused) return;
+    const cur = playlist[currentIndex];
+    if (!isOnlineItem(cur)) return;
+
+    if (!isInternetAvailable()) {
+      if (!playNextLocal('📴 Mất Internet — phát file trong máy')) {
+        waitingForNetwork = true;
+        updatePlayPauseUi(false);
+        setStatus('📴 Mất kết nối Internet — đang chờ mạng...', true);
+      }
+      return;
+    }
+
+    let pos = -1;
+    if (activeEngine === 'youtube' && ytPlayer && ytPlayerReady && ytPlayer.getCurrentTime) {
+      try { pos = ytPlayer.getCurrentTime() || 0; } catch (e) {}
+    } else if (activeEngine === 'html5' && cur.type === 'online') {
+      pos = videoEl.currentTime || 0;
+    }
+
+    if (pos >= 0) {
+      if (lastObservedTime >= 0 && Math.abs(pos - lastObservedTime) < 0.05) {
+        stallSeconds += 3;
+        if (stallSeconds >= 12 && hasLocalItems()) {
+          console.warn('Online playback stalled for 12s -> switching to local file');
+          offlineCooldownUntil = Date.now() + 25000;
+          stallSeconds = 0;
+          playNextLocal('📴 Mạng gián đoạn — phát file trong máy');
+        }
+      } else {
+        lastObservedTime = pos;
+        stallSeconds = 0;
+      }
+    }
   }
 
   function normalizePotentialUrl(raw) {
@@ -912,6 +1053,10 @@
   // ==================== Core Playback Logic ====================
   function getNextIndex() {
     if (!playlist.length) return -1;
+    const localOnly = !isInternetAvailable() && hasLocalItems();
+    if (localOnly) {
+      return findNextLocalFrom(currentIndex + 1);
+    }
     if (cfg.shuffle) {
       if (playlist.length === 1) return cfg.loop ? 0 : -1;
       let unplayed = [];
@@ -934,6 +1079,28 @@
     if (idx < 0 || idx >= playlist.length) return;
     clearTimers();
     stopNativeVideo();
+
+    // If internet is unavailable and target is an online/YouTube link, immediately skip to local file
+    if (isOnlineItem(playlist[idx]) && !isInternetAvailable()) {
+      const localIdx = findNextLocalFrom(idx);
+      if (localIdx !== -1) {
+        showOsd('📴 Không có Internet — phát file trong máy');
+        idx = localIdx;
+      } else {
+        currentIndex = idx;
+        activeEngine = 'none';
+        waitingForNetwork = true;
+        updatePlayPauseUi(false);
+        renderList();
+        setStatus('📴 Không có Internet — đang chờ kết nối mạng...', true);
+        return;
+      }
+    }
+
+    waitingForNetwork = false;
+    userPaused = false;
+    lastObservedTime = -1;
+    stallSeconds = 0;
     currentIndex = idx;
     autoFsDoneForTrack = false;
     playedHistory.add(idx);
@@ -1009,6 +1176,48 @@
     return true;
   }
 
+  function applyCaptionPreference(player) {
+    // Sync HTML5 video text tracks if any
+    try {
+      if (videoEl && videoEl.textTracks) {
+        for (let i = 0; i < videoEl.textTracks.length; i++) {
+          videoEl.textTracks[i].mode = cfg.captions ? 'showing' : 'disabled';
+        }
+      }
+    } catch (e) {}
+
+    const p = player || ytPlayer;
+    if (!p) return;
+    try {
+      if (!cfg.captions) {
+        if (typeof p.setOption === 'function') {
+          p.setOption('captions', 'track', {});
+        }
+        if (typeof p.unloadModule === 'function') {
+          p.unloadModule('captions');
+        }
+      } else {
+        if (typeof p.loadModule === 'function') {
+          p.loadModule('captions');
+        }
+        setTimeout(() => {
+          try {
+            if (!cfg.captions || !p) return;
+            if (typeof p.getOption === 'function' && typeof p.setOption === 'function') {
+              const tracks = p.getOption('captions', 'tracklist') || [];
+              if (Array.isArray(tracks) && tracks.length > 0) {
+                const chosen = tracks.find(t => t.languageCode === 'vi') || tracks[0];
+                p.setOption('captions', 'track', chosen);
+              } else {
+                p.setOption('captions', 'track', { languageCode: 'vi' });
+              }
+            }
+          } catch (err) {}
+        }, 350);
+      }
+    } catch (e) {}
+  }
+
   function configureYtIframeAttrs(player) {
     try {
       const iframe = player && player.getIframe ? player.getIframe() : document.getElementById('yt-player');
@@ -1072,6 +1281,11 @@
     clearTimers();
     consecutiveErrors++;
     updatePlayPauseUi(false);
+    const cur = playlist[currentIndex];
+    if (isOnlineItem(cur) && !isInternetAvailable() && hasLocalItems()) {
+      playNextLocal('📴 Mất Internet — phát file trong máy');
+      return;
+    }
     const delay = (playlist.length <= 1 || consecutiveErrors >= playlist.length) ? 8000 : 3000;
     setStatus(`⚠ ${reason} (chuyển bài sau ${Math.round(delay / 1000)}s)`, true);
     errorTimer = setTimeout(() => {
@@ -1082,6 +1296,14 @@
 
   function playYouTubeItem(item) {
     console.log('playYouTubeItem:', item.type, item.ytId, item.listId, 'ytReady=', ytReady, 'ytPlayerReady=', ytPlayerReady, 'creating=', ytPlayerCreating);
+    if (!isInternetAvailable()) {
+      if (!playNextLocal('📴 Không có Internet — phát file trong máy')) {
+        waitingForNetwork = true;
+        updatePlayPauseUi(false);
+        setStatus('📴 Không có Internet — đang chờ mạng...', true);
+      }
+      return;
+    }
     if (!ytReady || !window.YT || !window.YT.Player) {
       setStatus('Đang tải YouTube API...', false);
       clearTimers();
@@ -1090,8 +1312,12 @@
         if (playlist[currentIndex] !== item) return;
         if (ytReady && window.YT && window.YT.Player) {
           playYouTubeItem(item);
+        } else if (!isInternetAvailable() && hasLocalItems()) {
+          playNextLocal('📴 Không có Internet — phát file trong máy');
+        } else if (hasLocalItems()) {
+          offlineCooldownUntil = Date.now() + 20000;
+          playNextLocal('📴 Không tải được YouTube — phát file trong máy');
         } else {
-          // Direct iframe fallback if YT IFrame API script failed to load
           mountDirectYtIframeFallback(item);
         }
       }, 3000);
@@ -1137,8 +1363,11 @@
       rel: 0,
       modestbranding: 1,
       playsinline: 1,
-      enablejsapi: 1
+      enablejsapi: 1,
+      iv_load_policy: 3,
+      cc_load_policy: cfg.captions ? 1 : 0
     };
+    if (cfg.captions) playerVars.cc_lang_pref = 'vi';
     if (origin) playerVars.origin = origin;
     if (item.type === 'youtube_list') {
       playerVars.listType = 'playlist';
@@ -1171,22 +1400,26 @@
               armYtAutoplayWatchdog(e.target, targetItem);
             }
           },
+          onApiChange: e => {
+            applyCaptionPreference(e.target);
+          },
           onStateChange: e => {
             console.log('YT onStateChange:', e.data);
             const cur = playlist[currentIndex];
             if (!cur || activeEngine !== 'youtube') return;
             if (e.data === YT.PlayerState.PLAYING) {
               consecutiveErrors = 0;
+              stallSeconds = 0;
               updatePlayPauseUi(true);
               enterAutoFullscreenIfReady();
+              applyCaptionPreference(e.target);
+              setTimeout(() => applyCaptionPreference(e.target), 600);
+              setTimeout(() => applyCaptionPreference(e.target), 1500);
               try {
                 const vd = e.target.getVideoData ? e.target.getVideoData() : null;
-                if (vd && vd.title) {
-                  if (cur.title.startsWith('YouTube (')) {
-                    cur.title = vd.title;
-                    renderList();
-                  }
-                  setStatus(`[${currentIndex + 1}/${playlist.length}] ${vd.title}`, false);
+                if (vd && vd.title && cur.title.startsWith('YouTube (')) {
+                  cur.title = vd.title;
+                  renderList();
                 }
               } catch (err) {}
             } else if (e.data === YT.PlayerState.PAUSED) {
@@ -1227,6 +1460,7 @@
     if (activeEngine !== 'html5') return;
     consecutiveErrors = 0;
     updatePlayPauseUi(true);
+    applyCaptionPreference(null);
     enterAutoFullscreenIfReady();
   });
   videoEl.addEventListener('pause', () => {
@@ -1265,6 +1499,15 @@
 
   function playPrev() {
     if (!playlist.length) return;
+    if (!isInternetAvailable() && hasLocalItems()) {
+      for (let step = 1; step <= playlist.length; step++) {
+        const idx = (currentIndex - step + playlist.length * 2) % playlist.length;
+        if (playlist[idx].type === 'local') {
+          playTrack(idx);
+          return;
+        }
+      }
+    }
     const prev = currentIndex > 0 ? currentIndex - 1 : (cfg.loop ? playlist.length - 1 : 0);
     playTrack(prev);
   }
@@ -1281,10 +1524,13 @@
     if (activeEngine === 'youtube') {
       if (ytPlayer && ytPlayerReady && ytPlayer.getPlayerState) {
         if (ytPlayer.getPlayerState() === YT.PlayerState.PLAYING) {
+          userPaused = true;
           ytPlayer.pauseVideo();
           updatePlayPauseUi(false);
           if (withOsd) showOsd('⏸ Tạm dừng');
         } else {
+          userPaused = false;
+          stallSeconds = 0;
           ytPlayer.playVideo();
           updatePlayPauseUi(true);
           if (withOsd) showOsd('▶ Đang phát');
@@ -1295,16 +1541,20 @@
     } else if (activeEngine === 'native') {
       if (window.AndroidBridge && typeof AndroidBridge.nativeTogglePlayPause === 'function') {
         const nextState = !isCurrentlyPlaying;
+        userPaused = !nextState;
         AndroidBridge.nativeTogglePlayPause();
         if (withOsd) showOsd(nextState ? '▶ Đang phát' : '⏸ Tạm dừng');
       }
     } else if (activeEngine === 'html5') {
       if (videoEl.paused) {
+        userPaused = false;
+        stallSeconds = 0;
         videoEl.play().then(() => {
           updatePlayPauseUi(true);
           if (withOsd) showOsd('▶ Đang phát');
         }).catch(() => {});
       } else {
+        userPaused = true;
         videoEl.pause();
         updatePlayPauseUi(false);
         if (withOsd) showOsd('⏸ Tạm dừng');
@@ -1382,10 +1632,15 @@
     prebufferedIndex = nextIdx;
 
     const nextItem = playlist[nextIdx];
-    if (!nextItem || nextItem.type === 'local') return;
+    if (!nextItem || nextItem.type === 'local' || !isInternetAvailable()) return;
 
     bufBadge.textContent = `⚡ Buffer trước 3p: ${nextItem.title}`;
     bufBadge.style.display = 'block';
+    if (bufBadgeTimer !== null) clearTimeout(bufBadgeTimer);
+    bufBadgeTimer = setTimeout(() => {
+      bufBadgeTimer = null;
+      bufBadge.style.display = 'none';
+    }, 2500);
 
     if (nextItem.type === 'online') {
       preVideoEl.src = nextItem.uri;
@@ -1428,11 +1683,19 @@
       playedHistory.clear();
       if (currentIndex !== -1) playedHistory.add(currentIndex);
     }
-    prebufferedIndex = -1;
-    queuedNextIndex = -1;
-    bufBadge.style.display = 'none';
+    if (k !== 'captions') {
+      prebufferedIndex = -1;
+      queuedNextIndex = -1;
+      bufBadge.style.display = 'none';
+    }
     try { localStorage.setItem('tv_cfg', JSON.stringify(cfg)); } catch (e) {}
     updateButtons();
+
+    if (k === 'captions') {
+      applyCaptionPreference(ytPlayer);
+      showOsd(`💬 Phụ đề: ${cfg.captions ? 'BẬT' : 'TẮT'}`);
+      return;
+    }
 
     if (currentIndex !== -1 && playlist[currentIndex] && playlist[currentIndex].type === 'youtube_list' && ytPlayer && ytPlayerReady) {
       try {
@@ -1443,11 +1706,17 @@
   }
 
   function updateButtons() {
-    const map = { autoplay: ['btn-autoplay', '▶ Tự phát'], loop: ['btn-loop', '🔁 Loop'], shuffle: ['btn-shuffle', '🔀 Random'] };
+    const map = {
+      autoplay: ['btn-autoplay', '▶ Tự phát'],
+      loop: ['btn-loop', '🔁 Loop'],
+      shuffle: ['btn-shuffle', '🔀 Random'],
+      captions: ['btn-captions', '💬 Phụ đề']
+    };
     for (const k in map) {
       const el = document.getElementById(map[k][0]);
+      if (!el) continue;
       el.textContent = `${map[k][1]}: ${cfg[k] ? 'BẬT' : 'TẮT'}`;
-      el.classList.toggle('active', cfg[k]);
+      el.classList.toggle('active', !!cfg[k]);
     }
   }
 

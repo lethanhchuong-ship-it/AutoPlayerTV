@@ -7,6 +7,10 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.MediaPlayer;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -84,6 +88,7 @@ public class MainActivity extends AppCompatActivity {
 
     private LocalHttpServer localServer;
     private int serverPort = 0;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean nativeVideoActive = false;
@@ -205,6 +210,77 @@ public class MainActivity extends AppCompatActivity {
             webView.loadUrl("http://localhost:" + serverPort + "/index.html");
         } else {
             webView.loadUrl("file:///android_asset/index.html");
+        }
+
+        registerNetworkMonitor();
+    }
+
+    private boolean hasValidatedInternet() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active == null) return false;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps == null) return false;
+                return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            } else {
+                @SuppressWarnings("deprecation")
+                NetworkInfo info = cm.getActiveNetworkInfo();
+                return info != null && info.isConnected();
+            }
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private void notifyJsNetworkState(final boolean online) {
+        mainHandler.post(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "window.onNetworkStatusChanged && window.onNetworkStatusChanged(" + online + ")", null);
+            }
+        });
+    }
+
+    private void registerNetworkMonitor() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null) return;
+                networkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        notifyJsNetworkState(hasValidatedInternet());
+                    }
+
+                    @Override
+                    public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                        boolean ok = caps != null
+                                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                        notifyJsNetworkState(ok);
+                    }
+
+                    @Override
+                    public void onLost(Network network) {
+                        notifyJsNetworkState(hasValidatedInternet());
+                    }
+                };
+                cm.registerDefaultNetworkCallback(networkCallback);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void unregisterNetworkMonitor() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && networkCallback != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {}
+            networkCallback = null;
         }
     }
 
@@ -344,6 +420,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        unregisterNetworkMonitor();
         mainHandler.removeCallbacks(nativeProgressTicker);
         if (nativeVideoView != null) {
             try { nativeVideoView.stopPlayback(); } catch (Exception ignored) {}
@@ -834,6 +911,11 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public int getLocalServerPort() {
             return serverPort;
+        }
+
+        @JavascriptInterface
+        public boolean isNetworkAvailable() {
+            return hasValidatedInternet();
         }
 
         @JavascriptInterface
