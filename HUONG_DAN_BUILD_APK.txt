@@ -1,0 +1,15 @@
+HƯỚNG DẪN XUẤT FILE APK CÀI VÀO ANDROID TV BOX
+==============================================
+
+1. Tính năng đã tích hợp sẵn trong mã nguồn:
+   - Quét thư mục trên USB / bộ nhớ trong và tự động ghi danh sách ra file:
+     /sdcard/AutoPlayerTV/playlist.txt (và lưu kèm 1 bản playlist.txt ngay trong thư mục vừa quét).
+   - Thêm link YouTube và link video trực tuyến (HTTP/HTTPS), lưu chung vào chính file playlist.txt đó.
+   - Cơ chế Pre-Buffer thông minh: Khi video hiện tại còn <= 3 phút (180 giây) là chuyển bài và bài kế tiếp là link online/YouTube, app tự động tải đệm trước (buffer) ngầm bên dưới để chuyển cảnh mượt mà không bị xoay vòng chờ mạng.
+   - Tích hợp sẵn BootReceiver: Tự động mở app và phát ngay khi TV Box có điện trở lại (độ trễ 8 giây để TV kịp nhận ổ USB).
+
+2. Cách xuất ra file .apk trên máy tính (2 cách):
+   - Cách 1 (Android Studio): Mở thư mục `AutoPlayerTV` bằng Android Studio -> chọn menu Build -> Build Bundle(s) / APK(s) -> Build APK(s). File `app-debug.apk` sẽ nằm trong `app/build/outputs/apk/debug/`.
+   - Cách 2 (Dòng lệnh Windows/Mac/Linux nếu đã cài Gradle & Android SDK):
+     Mở Terminal tại thư mục `AutoPlayerTV` và chạy lệnh:
+     gradle assembleDebug

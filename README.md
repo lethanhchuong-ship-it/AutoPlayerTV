@@ -1,2 +1,29 @@
-# AutoPlayerTV
-AutoPlayer TV - Ung dung tu dong phat video USB &amp; YouTube cho Android TV Box (Amlogic S905Y4)
+# AutoPlayer TV (Android TV Box / Amlogic S905Y4)
+
+Ứng dụng phát video tự động chuyên dụng cho Android TV Box (đã kiểm thử thực tế trên chip **Amlogic S905Y4**, Android TV 14 / 32-bit `armeabi-v7a` và 64-bit `arm64-v8a`).
+
+## Tính năng chính (v1.3)
+- **Phát video cục bộ (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, `.ts`)** qua Local HTTP/1.1 Server (`206 Partial Content`) tích hợp sẵn, kèm tự động fallback sang `VideoView` phần cứng Android cho các codec HEVC/H.265.
+- **Tìm kiếm & phát clip / playlist YouTube**:
+  - Nút **Tìm clip YouTube / Thêm link** tìm trực tiếp không cần API Key, hoặc dán link YouTube / video trực tuyến.
+  - Tự động Pre-Buffer trước 3 phút cho bài online/YouTube kế tiếp.
+- **Quản lý Playlist linh hoạt**:
+  - **Quét Folder** trên bộ nhớ trong `/sdcard` hoặc USB và lưu ra `/sdcard/AutoPlayerTV/playlist.txt`.
+  - **Mở Playlist** có sẵn (`.txt`, `.m3u`, `.m3u8`).
+  - Chọn bài trực tiếp trong danh sách, hỗ trợ **Tự phát**, **Loop**, **Random**.
+- **Tự động toàn màn hình & điều khiển Remote TV**:
+  - Tự vào **Full Screen** ngay khi video bắt đầu phát.
+  - Khi đang Full Screen:
+    - **▲ / ▼**: Đổi video trước / tiếp theo
+    - **◀ / ▶**: Tua lui / tua tới **60 giây**
+    - **OK (Nút giữa)**: **Play / Pause**
+    - **Back**: Thoát toàn màn hình về giao diện danh sách
+- **Tự khởi động khi TV Box có điện** (`BootReceiver`).
+
+## Biên dịch APK
+Yêu cầu JDK 17, Android SDK (Platform 34, Build-Tools 34.0.0) và Gradle 8.5:
+```bash
+gradle assembleDebug
+# Hoặc bản Release (tự dùng autoplayer-release.jks nếu có trong thư mục app/)
+gradle assembleRelease
+```
